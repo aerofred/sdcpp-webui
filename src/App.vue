@@ -107,6 +107,7 @@ const statusTone = ref("");
 const cancelling = ref(false);
 let pollVersion = 0;
 const form = reactive<GenerationForm>(createBlankForm());
+const useGeneratedSigmas = ref(false);
 const followInputSize = ref(true);
 const enhancement = usePromptEnhancement(toRef(form, "prompt"), generationMode);
 const videoConstraints = computed(() => selectedRecipe.value?.video_constraints);
@@ -156,6 +157,22 @@ const videoOutputFormats = computed(() => {
 const outputFormats = computed(() => generationMode.value === "video" ? videoOutputFormats.value : imageOutputFormats.value);
 const samplers = computed(() => capabilities.value?.samplers || ["default"]);
 const schedulers = computed(() => capabilities.value?.schedulers || ["default"]);
+const presetSigmaScheduler = "preset_sigmas";
+const presetSigmaSteps = computed(() => {
+    if (generationMode.value !== "image") return 0;
+    const sigmas = useSelectedRecipe.value
+        ? selectedRecipe.value?.defaults?.custom_sigmas
+        : capabilities.value?.defaults_by_mode?.img_gen?.sample_params?.custom_sigmas;
+    return Array.isArray(sigmas) && sigmas.length >= 2 ? sigmas.length - 1 : 0;
+});
+const fixedSigmaSteps = computed(() => useGeneratedSigmas.value ? 0 : presetSigmaSteps.value);
+const sampleScheduler = computed({
+    get: () => fixedSigmaSteps.value ? presetSigmaScheduler : form.sample_params.scheduler,
+    set(scheduler: string) {
+        if (presetSigmaSteps.value) useGeneratedSigmas.value = scheduler !== presetSigmaScheduler;
+        if (scheduler !== presetSigmaScheduler) form.sample_params.scheduler = scheduler;
+    },
+});
 const availableLoras = computed(() => capabilities.value?.loras || []);
 const generationFeatures = computed<GenerationFeatures>(() => {
     const declared = useSelectedRecipe.value ? selectedRecipe.value?.effective_features : capabilities.value?.generation_features;
@@ -300,14 +317,14 @@ const isJobRunning = computed(() => {
     return currentStatus.value === "queued" || currentStatus.value === "generating";
 });
 
-function buildSampleSummary(sample: SampleParams): string {
-    const scheduler = sample.scheduler || "default";
+function buildSampleSummary(sample: SampleParams, fixedSteps = 0): string {
+    const scheduler = fixedSteps ? "Preset sigmas" : sample.scheduler || "default";
     const method = sample.sample_method || "default";
-    const steps = sample.sample_steps || 0;
+    const steps = fixedSteps || sample.sample_steps || 0;
     const flowShift = sample.flow_shift === "" || sample.flow_shift == null
         ? "flow auto"
         : `flow ${sample.flow_shift}`;
-    return [scheduler, ...(sampleHasFlowShift(sample) ? [flowShift] : []), method, `${steps} steps`].join(" · ");
+    return [scheduler, ...(!fixedSteps && sampleHasFlowShift(sample) ? [flowShift] : []), method, `${steps} steps`].join(" · ");
 }
 
 function buildGuidanceSummary(sample: SampleParams): string {
@@ -316,7 +333,7 @@ function buildGuidanceSummary(sample: SampleParams): string {
     return `cfg ${cfg}` + (hasFeature("distilled_guidance") ? ` · distilled ${distilled}` : "");
 }
 
-const sampleSummary = computed(() => buildSampleSummary(form.sample_params));
+const sampleSummary = computed(() => buildSampleSummary(form.sample_params, fixedSigmaSteps.value));
 const guidanceSummary = computed(() => buildGuidanceSummary(form.sample_params));
 const highNoiseSummary = computed(() => {
     return `moe ${formatSummaryNumber(form.moe_boundary)} · ${buildSampleSummary(form.high_noise_sample_params)} · ${buildGuidanceSummary(form.high_noise_sample_params)}`;
@@ -428,6 +445,7 @@ function selectRecipe(recipe: Recipe, refreshCurrent = true): void {
     selectedRecipe.value = recipe;
     syncGenerationMode(recipeMode.value);
     if (applyRecipeDefaultsOnSelect.value) {
+        useGeneratedSigmas.value = false;
         if (!useSelectedRecipe.value && capabilities.value?.runtime?.runtime_recipe) {
             const defaults = formFromCapabilities(capabilities.value);
             for (const key of ["width", "height", "video_frames", "fps", "strength"] as const) form[key] = defaults[key];
@@ -659,6 +677,12 @@ async function generate(): Promise<void> {
             preview_mode: previewMode.value,
             preview_interval: normalizePreviewInterval(previewInterval.value),
         }, generationFeatures.value);
+        if (fixedSigmaSteps.value) {
+            // Preset schedules can exceed the step limit for generated schedules.
+            request.sample_params.sample_steps = null;
+        } else if (presetSigmaSteps.value) {
+            request.sample_params.custom_sigmas = [];
+        }
         await ensureNotificationPermission();
         clearMessage();
         startElapsedTimer();
@@ -1076,6 +1100,7 @@ onBeforeUnmount(() => {
                 :enhancement="enhancement" @enhancement-settings="openEnhancementSettings"
                 :model-selected="canGenerate" :disabled="!canGenerate || mediaProcessing || submitting || (generationMode === 'video' && Boolean(videoLength.error))" :busy="isJobRunning"
                 :video-summary="videoLength.summary" :video-details="videoLength.details"
+                :fixed-sigma-steps="fixedSigmaSteps"
                 :can-cancel="canCancelCurrentJob" :cancelling="cancelling || Boolean(currentJob?.cancel_requested)"
                 :has-loras="showLoras" :lora-count="loras.filter(item => item.path).length"
                 :limits="capabilities?.limits" :size="generationSize" :size-multiple="dimensionMultiple" :recommended="recommendedDimensions"
@@ -1174,22 +1199,28 @@ onBeforeUnmount(() => {
                     <p class="hint">{{ sampleSummary }}</p>
                     <div class="fields">
                         <div class="field">
-                            <label>Scheduler</label>
-                            <select v-model="form.sample_params.scheduler">
+                            <label for="sample-scheduler">Scheduler</label>
+                            <select id="sample-scheduler" v-model="sampleScheduler">
+                                <option v-if="presetSigmaSteps" :value="presetSigmaScheduler">Preset sigmas</option>
                                 <option value="default">default</option>
                                 <option v-for="scheduler in schedulers" :key="scheduler" :value="scheduler">{{ scheduler }}</option>
                             </select>
                         </div>
-                        <div v-if="sampleHasFlowShift(form.sample_params)" class="field"><label>Flow Shift</label><input v-model="form.sample_params.flow_shift" type="number" step="0.01" placeholder="blank = default" /></div>
+                        <div v-if="!fixedSigmaSteps && sampleHasFlowShift(form.sample_params)" class="field"><label>Flow Shift</label><input v-model="form.sample_params.flow_shift" type="number" step="0.01" placeholder="blank = default" /></div>
                         <div class="field">
-                            <label>Method</label>
-                            <select v-model="form.sample_params.sample_method">
+                            <label for="sample-method">Method</label>
+                            <select id="sample-method" v-model="form.sample_params.sample_method">
                                 <option value="default">default</option>
                                 <option v-for="sampler in samplers" :key="sampler" :value="sampler">{{ sampler }}</option>
                             </select>
                         </div>
-                        <div class="field"><label>Steps</label><input v-model.number="form.sample_params.sample_steps" type="number" /></div>
+                        <div class="field">
+                            <label for="sample-steps">Steps</label>
+                            <input v-if="fixedSigmaSteps" id="sample-steps" :value="fixedSigmaSteps" type="number" disabled aria-describedby="preset-sigma-hint" />
+                            <input v-else id="sample-steps" v-model.number="form.sample_params.sample_steps" type="number" />
+                        </div>
                     </div>
+                    <p v-if="fixedSigmaSteps" id="preset-sigma-hint" class="hint">Select another scheduler to change the step count.</p>
                     <div v-if="sampleHasExtras(form.sample_params)" class="sample-panel__extras">
                         <button class="module-card__link" type="button" @click="toggleSection('sampleAdvanced')">
                             {{ sectionState.sampleAdvanced ? "Hide extras" : "Show extras" }}

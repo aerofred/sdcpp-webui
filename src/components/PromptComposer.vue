@@ -29,6 +29,7 @@ const props = defineProps<{
     followingInputSize: boolean;
     videoSummary: string;
     videoDetails: string;
+    fixedSigmaSteps: number;
 }>();
 const emit = defineEmits<{
     (event: "generate"): void;
@@ -51,14 +52,17 @@ const seedLabel = computed(() => props.form.seed < 0 ? "Random" : String(props.f
 const seedSummary = computed(() => seedLabel.value.length > 10
     ? `${seedLabel.value.slice(0, 6)}…${seedLabel.value.slice(-4)}`
     : seedLabel.value);
+const schedulerLabel = computed(() => props.fixedSigmaSteps ? "Preset sigmas" : props.form.sample_params.scheduler || "default");
+const samplingSteps = computed(() => props.fixedSigmaSteps || props.form.sample_params.sample_steps);
 const samplingSummary = computed(() => {
     const sample = props.form.sample_params;
-    return `${sample.scheduler || 'default'} · ${sample.sample_method || 'default'} · CFG ${sample.guidance.txt_cfg} · ${sample.sample_steps} steps`;
+    return `${schedulerLabel.value} · ${sample.sample_method || 'default'} · CFG ${sample.guidance.txt_cfg} · ${samplingSteps.value} steps`;
 });
 const samplingTitle = computed(() => {
     const sample = props.form.sample_params;
     const flowShift = sample.flow_shift === "" || sample.flow_shift == null ? "auto" : sample.flow_shift;
-    return `Scheduler: ${sample.scheduler || 'default'}; Method: ${sample.sample_method || 'default'}; CFG: ${sample.guidance.txt_cfg}; Steps: ${sample.sample_steps}; Flow Shift: ${flowShift}`;
+    return `Scheduler: ${schedulerLabel.value}; Method: ${sample.sample_method || 'default'}; CFG: ${sample.guidance.txt_cfg}; Steps: ${samplingSteps.value}` +
+        (props.fixedSigmaSteps ? "" : `; Flow Shift: ${flowShift}`);
 });
 
 function open(panel: string, event?: MouseEvent, toggle = true): void {
