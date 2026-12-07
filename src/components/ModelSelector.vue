@@ -90,20 +90,36 @@ function slotValue(models: Record<string, string> | undefined, id: string): stri
     return models?.[id] ?? (id === "tae" ? models?.taesd : id === "taesd" ? models?.tae : undefined);
 }
 
+function recipeFile(slot: Recipe["slots"][number]): string {
+    const id = slotValue(recipe.value?.models, slot.id);
+    return id && filesForSlot(slot).some((file) => file.id === id) ? id : "";
+}
+
 // A saved or current value wins while its file exists. A file that left the catalog (renamed,
-// moved, deleted) falls back to the recipe's file instead of leaving the slot empty; an
-// explicit "" (None) is kept.
-function resolveSlot(slot: Recipe["slots"][number], value: string | undefined): string {
-    const exists = (id: string | undefined) => !!id && filesForSlot(slot).some((file) => file.id === id);
-    if (value === "") return "";
-    if (exists(value)) return value as string;
-    const fallback = slotValue(recipe.value?.models, slot.id);
-    return exists(fallback) ? fallback as string : "";
+// moved, deleted) falls back to the recipe's file instead of leaving the slot empty. "" (None)
+// is kept for an optional slot only: a required slot, or a required_any group left without
+// any file, takes the recipe's files (an older UI saved emptied slots as "").
+function resolveSelection(values: Record<string, string | undefined>): Record<string, string> {
+    const slots = recipe.value?.slots || [];
+    const result = Object.fromEntries(slots.map((slot) => {
+        const value = values[slot.id];
+        if (value === "" && !slot.required) return [slot.id, ""];
+        if (value && filesForSlot(slot).some((file) => file.id === value)) return [slot.id, value];
+        return [slot.id, recipeFile(slot)];
+    }));
+    for (const group of recipe.value?.required_any || []) {
+        if (group.some((id) => result[id])) continue;
+        for (const id of group) {
+            const slot = slots.find((item) => item.id === id);
+            if (slot) result[id] = recipeFile(slot);
+        }
+    }
+    return result;
 }
 
 function restoreSelection(): void {
     const saved = savedSelections.value[storageScope.value]?.modelsByRecipe[selectedId.value];
-    selection.value = Object.fromEntries((recipe.value?.slots || []).map((slot) => [slot.id, resolveSlot(slot, slotValue(saved, slot.id))]));
+    selection.value = resolveSelection(Object.fromEntries((recipe.value?.slots || []).map((slot) => [slot.id, slotValue(saved, slot.id)])));
 }
 
 async function refresh(rescan = true): Promise<void> {
@@ -126,7 +142,7 @@ async function refresh(rescan = true): Promise<void> {
         } else if (restoring) {
             restoreSelection();
         }
-        selection.value = Object.fromEntries((recipe.value?.slots || []).map((slot) => [slot.id, resolveSlot(slot, selection.value[slot.id])]));
+        selection.value = resolveSelection(selection.value);
         restorePending = false;
         if (restoring && recipe.value) emit("recipe", recipe.value);
         emit("catalogRecipe", recipe.value || null);
