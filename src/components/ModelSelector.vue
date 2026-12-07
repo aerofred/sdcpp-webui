@@ -86,13 +86,24 @@ function selectRecipe(id: string): void {
     if (recipe.value) emit("recipe", recipe.value);
 }
 
+function slotValue(models: Record<string, string> | undefined, id: string): string | undefined {
+    return models?.[id] ?? (id === "tae" ? models?.taesd : id === "taesd" ? models?.tae : undefined);
+}
+
+// A saved or current value wins while its file exists. A file that left the catalog (renamed,
+// moved, deleted) falls back to the recipe's file instead of leaving the slot empty; an
+// explicit "" (None) is kept.
+function resolveSlot(slot: Recipe["slots"][number], value: string | undefined): string {
+    const exists = (id: string | undefined) => !!id && filesForSlot(slot).some((file) => file.id === id);
+    if (value === "") return "";
+    if (exists(value)) return value as string;
+    const fallback = slotValue(recipe.value?.models, slot.id);
+    return exists(fallback) ? fallback as string : "";
+}
+
 function restoreSelection(): void {
-    const saved = savedSelections.value[storageScope.value];
-    const current = saved?.modelsByRecipe[selectedId.value] ?? recipe.value?.models ?? {};
-    selection.value = Object.fromEntries((recipe.value?.slots || []).map((slot) => {
-        const value = current[slot.id] ?? (slot.id === "tae" ? current.taesd : slot.id === "taesd" ? current.tae : "") ?? "";
-        return [slot.id, filesForSlot(slot).some((file) => file.id === value) ? value : ""];
-    }));
+    const saved = savedSelections.value[storageScope.value]?.modelsByRecipe[selectedId.value];
+    selection.value = Object.fromEntries((recipe.value?.slots || []).map((slot) => [slot.id, resolveSlot(slot, slotValue(saved, slot.id))]));
 }
 
 async function refresh(rescan = true): Promise<void> {
@@ -115,10 +126,7 @@ async function refresh(rescan = true): Promise<void> {
         } else if (restoring) {
             restoreSelection();
         }
-        selection.value = Object.fromEntries((recipe.value?.slots || []).map((slot) => {
-            const value = selection.value[slot.id] || "";
-            return [slot.id, filesForSlot(slot).some((file) => file.id === value) ? value : ""];
-        }));
+        selection.value = Object.fromEntries((recipe.value?.slots || []).map((slot) => [slot.id, resolveSlot(slot, selection.value[slot.id])]));
         restorePending = false;
         if (restoring && recipe.value) emit("recipe", recipe.value);
         emit("catalogRecipe", recipe.value || null);
