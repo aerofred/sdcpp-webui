@@ -6,6 +6,8 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { createAviPreview } from "../lib/avi-preview";
 import { fetchServerMedia, mediaViewUrl, readServerApiKey } from "../lib/api";
 import { connectNativePlayback, createExpandButton, createPlaybackPicture } from "../lib/media-preview";
+import { parseDglMediaPath, type DglMediaKind, type DglMediaPath } from "../lib/dglMedia";
+import { hasDglNumberSpecifier } from "../lib/dglForm";
 import type { MediaOutput } from "../lib/types";
 
 const props = defineProps<{
@@ -15,19 +17,21 @@ const props = defineProps<{
     mediaView: boolean;
     mediaOutput?: MediaOutput;
     outputRevision: number;
+    savedPaths?: Record<string, string>;
 }>();
 const emit = defineEmits<{
     (event: "update:modelValue", value: string): void;
     (event: "save" | "save-as" | "run"): void;
     (event: "expand-image", src: string, alt: string): void;
+    (event: "drop-file", e: DragEvent): void;
+    (event: "view-saved-script", url: string, name: string): void;
 }>();
 
-type MediaKind = "image" | "video" | "avi";
-type MediaPath = { root: string; path: string; label: string; kind: MediaKind };
+type MediaKind = DglMediaKind;
 type MediaPreview = { path: string; url: string; kind: MediaKind; output: boolean };
 type ExpandedVideo = { kind: "video" | "avi"; url: string; path: string; position: number };
 type RenderedMedia = { load(preflight?: Response): void; destroy(): void };
-type MediaOptions = { enabled: boolean; output?: MediaOutput; outputRevision: number };
+type MediaOptions = { enabled: boolean; output?: MediaOutput; outputRevision: number; savedPaths: Record<string, string> };
 type PreviewSize = { width: number; height: number };
 
 const host = ref<HTMLElement>();
@@ -41,6 +45,12 @@ const pendingMedia = new WeakMap<HTMLElement, IntersectionObserver>();
 const renderedMedia = new WeakMap<HTMLElement, RenderedMedia[]>();
 const tabSize = 4;
 let view: EditorView | undefined;
+
+function onFileDrop(event: DragEvent): void {
+    if (!event.dataTransfer?.files.length) return;
+    event.stopPropagation();
+    emit("drop-file", event);
+}
 
 function openVideo(kind: ExpandedVideo["kind"], file: MediaPreview, position: number): void {
     expandedVideo.value = { kind, url: file.url, path: file.path, position };
@@ -66,39 +76,15 @@ watch(expandedHost, (host, _, onCleanup) => {
     player.load();
 });
 
-function outputRelativePath(value: string, output?: MediaOutput): string | undefined {
-    for (const directory of output?.paths ?? ["output"]) {
-        if (directory === ".") {
-            if (!value.startsWith("/") && !/^[a-z]:/i.test(value)) return value;
-            continue;
-        }
-        const prefix = directory.endsWith("/") ? directory : directory + "/";
-        const start = value.slice(0, prefix.length);
-        if (output?.case_insensitive ? start.toLowerCase() === prefix.toLowerCase() : start === prefix) {
-            return value.slice(prefix.length);
-        }
-    }
-}
-
-function parseMediaPath(literal: string, output?: MediaOutput): MediaPath | undefined {
+function parseMediaPath(literal: string, options: MediaOptions): DglMediaPath | undefined {
     let value: string;
     try {
         value = JSON.parse(literal);
     } catch {
         return;
     }
-    const label = value.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-    let root = "output";
-    let path = outputRelativePath(label, output);
-    if (path === undefined) {
-        const match = /^(input|assets)\/(.+)$/.exec(label);
-        if (!match) return;
-        [, root, path] = match;
-    }
-    if (path.split("/").some((part) => !part || /[. ]$/.test(part) || /[:*?"<>|\x00-\x1f\x7f]/.test(part))) return;
-    if (/\.avi$/i.test(path)) return { root, path, label, kind: "avi" };
-    if (/\.(mp4|webm)$/i.test(path)) return { root, path, label, kind: "video" };
-    if (/\.(png|jpe?g|gif|webp)$/i.test(path)) return { root, path, label, kind: "image" };
+    const path = options.savedPaths[value] ?? (hasDglNumberSpecifier(value) ? undefined : value);
+    return path === undefined ? undefined : parseDglMediaPath(path, options.output);
 }
 
 class MediaWidget extends WidgetType {
@@ -142,7 +128,8 @@ class MediaWidget extends WidgetType {
             const media = file.kind === "avi"
                 ? createAviPreview(card, file.url, file.path, unavailable, { onExpand: (frame) => openVideo("avi", file, frame) })
                 : file.kind === "video" ? createNativeVideo(card, file, unavailable, (position) => openVideo("video", file, position))
-                    : createImagePreview(card, file, unavailable);
+                    : file.kind === "audio" ? createAudioPreview(card, file, unavailable)
+                        : createImagePreview(card, file, unavailable);
             const lifetime = new AbortController();
             addPreviewResizeHandle(editor, block, card, file.path, this.sizes[index], (size) => { this.sizes[index] = size; }, lifetime.signal);
             return {
@@ -155,6 +142,8 @@ class MediaWidget extends WidgetType {
                     block.classList.remove("dgl-media-empty");
                     if (response?.ok) {
                         media.load(response);
+                        if (file.kind !== "audio")
+                            addScriptButton(card, file, lifetime.signal);
                         editor.requestMeasure();
                     } else {
                         unavailable();
@@ -185,6 +174,20 @@ class MediaWidget extends WidgetType {
         renderedMedia.get(block)?.forEach((media) => media.destroy());
         renderedMedia.delete(block);
     }
+}
+
+const codeIcon = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4 2 8l3.5 4M10.5 4 14 8l-3.5 4"/></svg>';
+
+function addScriptButton(card: HTMLElement, file: MediaPreview, signal: AbortSignal): void {
+    const button = card.appendChild(card.ownerDocument.createElement("button"));
+    button.type = "button";
+    button.className = "dgl-preview-script";
+    button.innerHTML = codeIcon;
+    button.title = "View generation script";
+    button.setAttribute("aria-label", "View generation script for " + file.path);
+    button.setAttribute("aria-haspopup", "dialog");
+    button.addEventListener("click", () => emit("view-saved-script", file.url, file.path.split(/[/\\]/).pop() ?? file.path), { signal });
 }
 
 function addPreviewResizeHandle(editor: EditorView, block: HTMLElement, card: HTMLElement, path: string,
@@ -256,7 +259,7 @@ function addPreviewResizeHandle(editor: EditorView, block: HTMLElement, card: HT
     applySize(initial);
 }
 
-function connectMediaSource(media: HTMLImageElement | HTMLVideoElement, url: string, unavailable: () => void): RenderedMedia {
+function connectMediaSource(media: HTMLImageElement | HTMLMediaElement, url: string, unavailable: () => void): RenderedMedia {
     const abort = new AbortController();
     let mediaUrl = "";
     media.addEventListener("error", unavailable, { once: true, signal: abort.signal });
@@ -293,6 +296,21 @@ function createImagePreview(card: HTMLElement, file: MediaPreview, unavailable: 
     image.addEventListener("load", () => { expand.disabled = false; }, { once: true });
     card.appendChild(expand);
     return connectMediaSource(image, file.url, unavailable);
+}
+
+function createAudioPreview(card: HTMLElement, file: MediaPreview, unavailable: () => void): RenderedMedia {
+    const audio = card.appendChild(card.ownerDocument.createElement("audio"));
+    audio.className = "dgl-preview-audio";
+    audio.controls = true;
+    audio.preload = "metadata";
+    const media = connectMediaSource(audio, file.url, unavailable);
+    return {
+        load: media.load,
+        destroy() {
+            audio.pause();
+            media.destroy();
+        },
+    };
 }
 
 function createNativeVideo(card: HTMLElement, file: { url: string; path: string; position?: number }, unavailable: () => void,
@@ -333,7 +351,7 @@ function scanSource(doc: Text, options: MediaOptions) {
         if (!kind) continue;
         marks.push(Decoration.mark({ class: "dgl-token-" + kind }).range(from, to));
         if (!options.enabled || kind !== "string") continue;
-        const file = parseMediaPath(match[0], options.output);
+        const file = parseMediaPath(match[0], options);
         if (!file) continue;
 
         marks.push(Decoration.mark({ class: "dgl-media-path" }).range(from + 1, to - 1));
@@ -358,7 +376,7 @@ function scanSource(doc: Text, options: MediaOptions) {
 }
 
 function mediaOptions(): MediaOptions {
-    return { enabled: props.mediaView, output: props.mediaOutput, outputRevision: props.outputRevision };
+    return { enabled: props.mediaView, output: props.mediaOutput, outputRevision: props.outputRevision, savedPaths: props.savedPaths ?? {} };
 }
 
 const sourceMarkup = StateField.define({
@@ -389,14 +407,32 @@ function editorState(doc: string): EditorState {
                 ...historyKeymap,
             ]),
             EditorView.updateListener.of((update) => {
-                if (update.docChanged) emit("update:modelValue", update.state.doc.toString());
+                if (update.docChanged && !syncingModel) emit("update:modelValue", update.state.doc.toString());
             }),
         ],
     });
 }
 
+let syncingModel = false;
 watch([() => props.documentRevision, () => props.modelValue], ([revision, text], [previousRevision]) => {
-    if (!view || (revision === previousRevision && view.state.doc.toString() === text.replace(/\r\n?/g, "\n"))) return;
+    if (!view) return;
+    const next = text.replace(/\r\n?/g, "\n");
+    const current = view.state.doc.toString();
+    if (revision === previousRevision) {
+        if (current === next) return;
+        let start = 0;
+        while (start < current.length && start < next.length && current[start] === next[start]) ++start;
+        let end = 0;
+        while (end < current.length - start && end < next.length - start
+            && current[current.length - 1 - end] === next[next.length - 1 - end]) ++end;
+        syncingModel = true;
+        try {
+            view.dispatch({ changes: { from: start, to: current.length - end, insert: next.slice(start, next.length - end) } });
+        } finally {
+            syncingModel = false;
+        }
+        return;
+    }
     view.setState(editorState(text));
     view.scrollDOM.scrollTop = 0;
     view.scrollDOM.scrollLeft = 0;
@@ -404,7 +440,7 @@ watch([() => props.documentRevision, () => props.modelValue], ([revision, text],
 watch(() => props.readOnly, (value) => {
     view?.dispatch({ effects: readOnly.reconfigure(EditorState.readOnly.of(value)) });
 });
-watch([() => props.mediaView, () => props.mediaOutput, () => props.outputRevision], () => {
+watch([() => props.mediaView, () => props.mediaOutput, () => props.outputRevision, () => props.savedPaths], () => {
     view?.dispatch({ effects: setMediaOptions.of(mediaOptions()) });
     if (!props.mediaView) videoDialog.value?.close();
 });
@@ -420,7 +456,7 @@ defineExpose({ focus: () => view?.focus() });
 </script>
 
 <template>
-    <div ref="host" class="dgl-code"></div>
+    <div ref="host" class="dgl-code" @drop.capture="onFileDrop"></div>
     <dialog v-if="expandedVideo" ref="videoDialog" class="lightbox dgl-video-dialog"
         :aria-label="'Expanded video ' + expandedVideo.path" @click.self="videoDialog?.close()" @close="clearExpandedVideo">
         <button class="lightbox__close" type="button" autofocus @click="videoDialog?.close()">Close</button>
@@ -478,6 +514,7 @@ defineExpose({ focus: () => view?.focus() });
     padding-inline-start: calc(12px + min(var(--dgl-media-indent), 25%));
 }
 .dgl-code :deep(.dgl-media-block.dgl-media-empty) { padding: 0; }
+.dgl-code :deep(.dgl-preview-audio) { display: block; width: 320px; max-width: 100%; }
 .dgl-code :deep(.dgl-media-block figure) {
     position: relative;
     display: flex;
@@ -492,6 +529,20 @@ defineExpose({ focus: () => view?.focus() });
     padding-inline-end: 16px;
 }
 .dgl-code :deep(.dgl-media-block .dgl-media-resized) { max-width: 100%; max-height: min(67dvh, 760px); }
+.dgl-code :deep(.dgl-preview-script) {
+    position: absolute;
+    inset: 0 0 auto auto;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    color: var(--muted);
+    background: transparent;
+    cursor: pointer;
+}
+.dgl-code :deep(.dgl-preview-script:is(:hover, :focus-visible)) { color: var(--primary); }
 .dgl-code :deep(.dgl-preview-resize) {
     position: absolute;
     inset: auto 0 0 auto;
@@ -634,7 +685,7 @@ defineExpose({ focus: () => view?.focus() });
 }
 .dgl-video-dialog:not([open]) { display: none; }
 .dgl-expanded-host { width: min(100%, 1280px); }
-.dgl-expanded-host :deep(.dgl-expanded-player) {
+:global(.dgl-expanded-host .dgl-expanded-player) {
     display: grid;
     grid-template-rows: minmax(0, 1fr) auto;
     border-radius: 12px;
@@ -642,7 +693,7 @@ defineExpose({ focus: () => view?.focus() });
     color: #f7f7f8;
     box-shadow: 0 20px 60px #0006;
 }
-.dgl-expanded-host :deep(.dgl-playback-picture) {
+:global(.dgl-expanded-host .dgl-playback-picture) {
     display: block;
     min-height: 0;
     padding: 0;
@@ -652,37 +703,37 @@ defineExpose({ focus: () => view?.focus() });
     background: #09090b;
     cursor: pointer;
 }
-.dgl-expanded-host :deep(.dgl-playback-picture :is(img, video)) {
+:global(.dgl-expanded-host .dgl-playback-picture :is(img, video)) {
     display: block;
     width: 100%;
     max-height: min(75dvh, calc(100dvh - 144px));
     object-fit: contain;
 }
-.dgl-expanded-host :deep(.dgl-expanded-player:fullscreen) {
+:global(.dgl-expanded-host .dgl-expanded-player:fullscreen) {
     width: 100%;
     height: 100%;
     border-radius: 0;
 }
-.dgl-expanded-host :deep(.dgl-expanded-player:fullscreen .dgl-playback-picture) { border-radius: 0; }
-.dgl-expanded-host :deep(.dgl-expanded-player:fullscreen .dgl-playback-picture :is(img, video)) {
+:global(.dgl-expanded-host .dgl-expanded-player:fullscreen .dgl-playback-picture) { border-radius: 0; }
+:global(.dgl-expanded-host .dgl-expanded-player:fullscreen .dgl-playback-picture :is(img, video)) {
     height: 100%;
     max-height: none;
 }
-.dgl-expanded-host :deep(.dgl-playback-controls) {
+:global(.dgl-expanded-host .dgl-playback-controls) {
     display: block;
     padding: 0 14px 8px;
     transition: opacity 160ms ease;
 }
-.dgl-expanded-host :deep(.dgl-controls-idle .dgl-playback-controls:not(:has(:focus-visible))) {
+:global(.dgl-expanded-host .dgl-controls-idle .dgl-playback-controls:not(:has(:focus-visible))) {
     opacity: 0;
     pointer-events: none;
 }
-.dgl-expanded-host :deep(.dgl-playback-row), .dgl-expanded-host :deep(.dgl-playback-volume) {
+:global(.dgl-expanded-host .dgl-playback-row), :global(.dgl-expanded-host .dgl-playback-volume) {
     display: flex;
     align-items: center;
     gap: 6px;
 }
-.dgl-expanded-host :deep(.dgl-playback-row button) {
+:global(.dgl-expanded-host .dgl-playback-row button) {
     flex: 0 0 auto;
     width: 36px;
     height: 34px;
@@ -690,29 +741,29 @@ defineExpose({ focus: () => view?.focus() });
     background: transparent;
     color: inherit;
 }
-.dgl-expanded-host :deep(.dgl-playback-row button:hover:not(:disabled)) { background: #fff2; }
-.dgl-expanded-host :deep(.dgl-playback-row button svg) { width: 22px; height: 22px; }
-.dgl-expanded-host :deep(.dgl-playback-time) {
+:global(.dgl-expanded-host .dgl-playback-row button:hover:not(:disabled)) { background: #fff2; }
+:global(.dgl-expanded-host .dgl-playback-row button svg) { width: 22px; height: 22px; }
+:global(.dgl-expanded-host .dgl-playback-time) {
     margin-right: auto;
     white-space: nowrap;
     font-size: 12px;
     font-variant-numeric: tabular-nums;
     color: #dbdce3;
 }
-.dgl-expanded-host :deep(.dgl-playback-volume input) { width: clamp(36px, 8vw, 76px); }
-.dgl-expanded-host :deep(.dgl-playback-controls input) {
+:global(.dgl-expanded-host .dgl-playback-volume input) { width: clamp(36px, 8vw, 76px); }
+:global(.dgl-expanded-host .dgl-playback-controls input) {
     --playback-track: linear-gradient(to right, #f0f0f5 var(--playback-position, 0%), #fff4 var(--playback-position, 0%));
 }
-.dgl-expanded-host :deep(.dgl-playback-timeline) { position: relative; }
-.dgl-expanded-host :deep(.dgl-playback-seek) { display: block; height: 24px; }
-.dgl-expanded-host :deep(.dgl-playback-seek:is(:hover, :focus-visible, :active)::-webkit-slider-runnable-track) { height: 5px; }
-.dgl-expanded-host :deep(.dgl-playback-seek:is(:hover, :focus-visible, :active)::-moz-range-track) { height: 5px; }
-.dgl-expanded-host :deep(.dgl-playback-seek::-webkit-slider-thumb) { width: 12px; height: 12px; margin-top: -4.5px; background: #f0f0f5; }
-.dgl-expanded-host :deep(.dgl-playback-seek:is(:hover, :focus-visible, :active)::-webkit-slider-thumb) { margin-top: -3.5px; }
-.dgl-expanded-host :deep(.dgl-playback-seek::-moz-range-thumb) { width: 12px; height: 12px; background: #f0f0f5; }
-.dgl-expanded-host :deep(.dgl-playback-volume input::-webkit-slider-thumb) { background: #f0f0f5; }
-.dgl-expanded-host :deep(.dgl-playback-volume input::-moz-range-thumb) { background: #f0f0f5; }
-.dgl-expanded-host :deep(.dgl-playback-hint) {
+:global(.dgl-expanded-host .dgl-playback-timeline) { position: relative; }
+:global(.dgl-expanded-host .dgl-playback-seek) { display: block; height: 24px; }
+:global(.dgl-expanded-host .dgl-playback-seek:is(:hover, :focus-visible, :active)::-webkit-slider-runnable-track) { height: 5px; }
+:global(.dgl-expanded-host .dgl-playback-seek:is(:hover, :focus-visible, :active)::-moz-range-track) { height: 5px; }
+:global(.dgl-expanded-host .dgl-playback-seek::-webkit-slider-thumb) { width: 12px; height: 12px; margin-top: -4.5px; background: #f0f0f5; }
+:global(.dgl-expanded-host .dgl-playback-seek:is(:hover, :focus-visible, :active)::-webkit-slider-thumb) { margin-top: -3.5px; }
+:global(.dgl-expanded-host .dgl-playback-seek::-moz-range-thumb) { width: 12px; height: 12px; background: #f0f0f5; }
+:global(.dgl-expanded-host .dgl-playback-volume input::-webkit-slider-thumb) { background: #f0f0f5; }
+:global(.dgl-expanded-host .dgl-playback-volume input::-moz-range-thumb) { background: #f0f0f5; }
+:global(.dgl-expanded-host .dgl-playback-hint) {
     position: absolute;
     bottom: 100%;
     translate: -50% 0;
@@ -723,9 +774,9 @@ defineExpose({ focus: () => view?.focus() });
     font: 12px var(--font-mono);
     pointer-events: none;
 }
-.dgl-expanded-host :deep(:is(button, input):focus-visible) { outline: 2px solid #fff; outline-offset: -2px; }
+:global(.dgl-expanded-host :is(button, input):focus-visible) { outline: 2px solid #fff; outline-offset: -2px; }
 @media (prefers-reduced-motion: reduce) {
-    .dgl-expanded-host :deep(.dgl-playback-controls) { transition: none; }
+    :global(.dgl-expanded-host .dgl-playback-controls) { transition: none; }
 }
 .dgl-code :deep(.dgl-media-block [hidden]) { display: none; }
 .dgl-code :deep(.dgl-media-block .dgl-media-unavailable) { min-width: 0; max-width: 100%; height: auto; }

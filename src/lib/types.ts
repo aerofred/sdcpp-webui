@@ -186,6 +186,7 @@ export interface Capabilities {
 export interface ImageOutput {
   index: number;
   b64_json: string;
+  generation_info?: string;
 }
 
 export type JobKind = "img_gen" | "vid_gen";
@@ -197,6 +198,7 @@ export interface JobResult {
   mime_type?: string;
   fps?: number;
   frame_count?: number;
+  generation_info?: string;
 }
 
 export interface Job {
@@ -216,6 +218,7 @@ export interface Job {
     completed: number | null;
     total: number | null;
     unit: string | null;
+    rate?: number | null;
     stage_elapsed_ms: number;
     elapsed_ms: number;
   } | null;
@@ -294,7 +297,8 @@ export interface Recipe {
   effective_features?: GenerationFeatures;
   slots: { id: string; label: string; category: string; categories?: string[]; required: boolean }[];
 }
-export interface ModelFile { id: string; name?: string; category: string; }
+export interface MediaFile { root: string; path: string; kind: "image" | "video" | "audio"; }
+export interface ModelFile { id: string; name?: string; category: string; path?: string; }
 export interface CatalogError { file: string; message: string; }
 export interface DglOutput {
     name: string;
@@ -307,9 +311,43 @@ export interface DglOutput {
 
 export interface DglMedia {
     name: string;
-    mime_type: "image/png" | "video/webm" | "video/x-msvideo";
+    mime_type: "image/png" | "image/jpeg" | "image/webp" |
+        "video/webm" | "video/x-msvideo" | "video/mp4" |
+        "audio/wav" | "audio/flac" | "audio/mpeg" | "audio/mp4";
     b64_json?: string;
+    dgl?: DglSource;
     error?: { code: string; message: string };
+}
+
+export interface DglSource {
+    source: string;
+}
+
+export type DglSourceInspection = ({ status: "found" } & DglSource) | { status: "missing" | "unsupported" | "invalid" };
+
+export interface DglJobInput {
+    type: "string" | "bytes";
+    value: string;
+}
+
+export interface DglModelSource {
+    path: string;
+    url: string;
+    line: number;
+    state: "present" | "missing" | "no_digest" | "blocked";
+    reason?: string;
+}
+
+export interface DglModelSourceCheck {
+    download_allowed: boolean;
+    download_reason?: string;
+    models: DglModelSource[];
+}
+
+export interface DglDownloadJob extends Omit<ProgressJob, "preview"> {
+    id: string;
+    status: "queued" | "generating" | "completed" | "failed" | "cancelled";
+    error: { code: string; message: string } | null;
 }
 
 export interface DglJob extends Omit<ProgressJob, "preview"> {

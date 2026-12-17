@@ -10,15 +10,21 @@ import type { Dimensions, InputResolution } from "./lib/resolution";
 import { useVideoLength } from "./lib/video-length";
 import CollapsibleSection from "./components/CollapsibleSection.vue";
 import ModelSelector from "./components/ModelSelector.vue";
+import NumberField from "./components/NumberField.vue";
 import SearchableSelect from "./components/SearchableSelect.vue";
 import MediaDropzone from "./components/MediaDropzone.vue";
 import StatusChip from "./components/StatusChip.vue";
 import GenerationProgress from "./components/GenerationProgress.vue";
 import ImageCompare from "./components/ImageCompare.vue";
+import GeneratingCanvas from "./components/GeneratingCanvas.vue";
 import DglWorkspace from "./components/DglWorkspace.vue";
+import GenerationScriptDialog from "./components/GenerationScriptDialog.vue";
 import { cancelJob, getCapabilities, getJob, readServerApiKey, saveServerApiKey, submitImageJob, submitVideoJob } from "./lib/api";
+import type { DglSource } from "./lib/types";
 import { applyRecipeDefaults, buildRequestBodyForMode, createBlankForm, formFromCapabilities } from "./lib/form";
 import { availableCacheModes, featuresForMode, supportsEta, supportsFlowShift, usesSCM } from "./lib/generation-features";
+import { droppedDglScript } from "./lib/dglMedia";
+import { dglSessionKey } from "./lib/dglSession";
 import { assignImageEntries, clearImageEntries, filesToImageEntries, removeImageEntry } from "./lib/images";
 import { createStoredRef, normalizePollIntervalMs, normalizePreviewInterval } from "./lib/settings";
 import { getNotificationPermission, isNotificationSupported, requestNotificationPermission, sendBrowserNotification } from "./lib/notifications";
@@ -65,12 +71,18 @@ const notificationStatusMessage = computed(() => {
     return "Browser permission is needed before notifications can be shown.";
 });
 const settingsOpen = ref(false);
-const dglOpen = ref(false);
-const dglVisited = ref(false);
+const settingsDialog = ref<HTMLDialogElement>();
+// Each tab keeps its own page; a new tab starts on the page last used in any tab.
+const lastDglOpen = createStoredRef(dglSessionKey("open"), false, (value: unknown) => value === true);
+const dglOpen = createStoredRef(dglSessionKey("open"), lastDglOpen.value, (value: unknown) => value === true, "sessionStorage");
+watch(dglOpen, (open) => { lastDglOpen.value = open; });
+const dglVisited = ref(dglOpen.value);
+const dglWorkspace = ref<InstanceType<typeof DglWorkspace>>();
+const scriptDialog = ref<InstanceType<typeof GenerationScriptDialog>>();
 const { theme, resolvedTheme, toggleTheme } = useTheme();
 const themeToggleLabel = computed(() => resolvedTheme.value === "dark" ? "Switch to light mode" : "Switch to dark mode");
 const generationMode = ref<GenerationMode>("image");
-const lightboxOpen = ref(false);
+const lightbox = ref<HTMLDialogElement>();
 const generationDetails = ref<HTMLDialogElement | null>(null);
 const lightboxImageSrc = ref("");
 const lightboxImageAlt = ref("");
@@ -242,6 +254,11 @@ const previewMode = computed(() => supportsPreview.value && previewModes.value.i
 const currentStatus = computed(() => currentJob.value?.status || "idle");
 const currentJobKind = computed(() => currentJob.value?.kind || null);
 const currentImages = computed(() => currentJobKind.value === "img_gen" ? currentJob.value?.result?.images || [] : []);
+const selectedGenerationSource = computed(() => {
+    const index = Math.min(selectedOutputIndex.value, currentImages.value.length - 1);
+    const source = currentJobKind.value === "vid_gen" ? currentJob.value?.result?.generation_info : currentImages.value[index]?.generation_info;
+    return typeof source === "string" && source.trim() ? source : undefined;
+});
 const selectedImage = computed(() => {
     if (!currentImages.value.length) {
         return null;
@@ -528,7 +545,7 @@ function syncGenerationMode(mode: GenerationMode): void {
 function openSettings(): void {
     refreshNotificationPermission();
     composer.value?.close();
-    settingsOpen.value = !settingsOpen.value;
+    settingsOpen.value = true;
 }
 
 async function onNotifyToggle(): Promise<void> {
@@ -537,12 +554,26 @@ async function onNotifyToggle(): Promise<void> {
     }
 }
 
-function toggleDgl(): void {
+function showPage(dgl: boolean): void {
     composer.value?.close();
-    settingsOpen.value = false;
-    dglOpen.value = !dglOpen.value;
-    if (dglOpen.value) dglVisited.value = true;
+    dglOpen.value = dgl;
+    if (dgl) dglVisited.value = true;
 }
+
+async function openDglDraft(script: DglSource, name: string): Promise<boolean> {
+    dglVisited.value = true;
+    await nextTick();
+    if (!dglWorkspace.value?.openImportedDraft(script, name)) return false;
+    showPage(true);
+    return true;
+}
+
+watch(settingsOpen, (open) => {
+    const dialog = settingsDialog.value;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    else if (!open && dialog.open) dialog.close();
+}, { flush: "post" });
 
 async function openEnhancementSettings(): Promise<void> {
     composer.value?.close();
@@ -825,12 +856,12 @@ function openLightbox(src: string | null | undefined = previewImageSrc.value, al
     composer.value?.close();
     lightboxImageSrc.value = src;
     lightboxImageAlt.value = alt;
-    lightboxOpen.value = true;
-    void nextTick(() => document.getElementById("lightbox-close")?.focus());
+    void nextTick(() => {
+        if (lightbox.value && !lightbox.value.open) lightbox.value.showModal();
+    });
 }
 
 function closeLightbox(): void {
-    lightboxOpen.value = false;
     lightboxImageSrc.value = "";
     lightboxImageAlt.value = "";
     if (lightboxTrigger?.getClientRects().length) lightboxTrigger.focus();
@@ -843,16 +874,26 @@ async function onPaste(event: ClipboardEvent): Promise<void> {
 }
 
 function onReferenceDragover(event: DragEvent): void {
-    if (event.dataTransfer?.types.includes("Files") && (hasFeature("init_image") || hasFeature("ref_images"))) {
+    if (event.dataTransfer?.types.includes("Files")) {
         event.preventDefault();
         event.dataTransfer.dropEffect = "copy";
     }
 }
 
 async function onReferenceDrop(event: DragEvent): Promise<void> {
-    if (event.defaultPrevented || !event.dataTransfer?.files.length) return;
+    const files = event.dataTransfer?.files;
+    if (event.defaultPrevented || !files?.length) return;
     event.preventDefault();
-    await acceptReferenceFiles(event.dataTransfer.files);
+    const script = droppedDglScript(event);
+    if (script) {
+        try {
+            await openDglDraft({ source: await script.text() }, script.name);
+        } catch (error) {
+            setMessage(error instanceof Error ? error.message : String(error), "error");
+        }
+        return;
+    }
+    await acceptReferenceFiles(files);
 }
 
 async function acceptReferenceFiles(files: FileList): Promise<void> {
@@ -904,9 +945,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-    <div class="shell studio-shell" :class="{ 'studio-shell--creating': !settingsOpen && !dglOpen }">
+    <div class="shell studio-shell" :class="{ 'studio-shell--creating': !dglOpen }">
         <header class="studio-header">
-            <a class="studio-brand" href="#" aria-label="stable-diffusion.cpp home" @click.prevent="settingsOpen = false; dglOpen = false"><img class="studio-brand__mark" :src="brandIcon" alt="" /><span>stable-diffusion.cpp</span></a>
+            <a class="studio-brand" href="#" aria-label="stable-diffusion.cpp home" @click.prevent="showPage(false)"><img class="studio-brand__mark" :src="brandIcon" alt="" /><span>stable-diffusion.cpp</span></a>
+            <nav class="segmented studio-nav" :class="{ 'studio-nav--second': dglOpen }" aria-label="Pages">
+                <span class="studio-nav__indicator" aria-hidden="true"></span>
+                <button type="button" :aria-pressed="!dglOpen" @click="showPage(false)">Studio</button>
+                <button type="button" :aria-pressed="dglOpen" @click="showPage(true)">DGL</button>
+            </nav>
             <div class="studio-header__actions">
                 <StatusChip :status="serviceOnline ? 'online' : 'offline'" :label="serviceOnline ? 'Online' : 'Offline'" />
                 <button class="btn-ghost studio-theme-toggle" type="button" :aria-label="themeToggleLabel" :title="themeToggleLabel" @click="toggleTheme">
@@ -918,13 +964,23 @@ onBeforeUnmount(() => {
                         <path v-else d="M20.9 13.3A9 9 0 0 1 10.7 3.1a9 9 0 1 0 10.2 10.2Z" />
                     </svg>
                 </button>
-                <button class="btn-ghost" type="button" :aria-pressed="dglOpen && !settingsOpen" @click="toggleDgl">DGL</button>
-                <button class="btn-ghost" type="button" :aria-pressed="settingsOpen" @click="openSettings">Settings</button>
+                <button class="btn-ghost studio-theme-toggle" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" @click="openSettings">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                        <circle cx="12" cy="12" r="3" />
+                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                    </svg>
+                </button>
             </div>
         </header>
-        <section v-if="settingsOpen" class="studio-settings panel" aria-label="Settings">
-            <div class="settings-heading"><h1>Settings</h1><button class="btn-secondary" type="button" @click="refreshCapabilities()" :disabled="loadingCapabilities">{{ loadingCapabilities ? 'Refreshing…' : 'Refresh server info' }}</button></div>
-            <div class="settings">
+        <dialog ref="settingsDialog" class="generation-details studio-settings" aria-labelledby="settings-title" @close="settingsOpen = false">
+            <div class="generation-details__header">
+                <h2 id="settings-title">Settings</h2>
+                <div class="settings-heading">
+                    <button class="btn-secondary" type="button" @click="refreshCapabilities()" :disabled="loadingCapabilities">{{ loadingCapabilities ? 'Refreshing…' : 'Refresh server info' }}</button>
+                    <form method="dialog"><button class="btn-ghost" type="submit">Close</button></form>
+                </div>
+            </div>
+            <div v-if="settingsOpen" class="settings generation-details__body">
                 <div class="settings__grid">
                     <div class="field">
                         <label for="theme">Theme</label>
@@ -1027,10 +1083,10 @@ onBeforeUnmount(() => {
                 </fieldset>
                 <div v-if="capabilitiesError" class="status-message status-message--error">{{ capabilitiesError }}</div>
             </div>
-        </section>
-        <DglWorkspace v-if="dglVisited" v-show="dglOpen && !settingsOpen" :active="dglOpen && !settingsOpen" :poll-interval-ms="pollIntervalMs"
+        </dialog>
+        <DglWorkspace v-if="dglVisited" v-show="dglOpen" ref="dglWorkspace" :active="dglOpen" :poll-interval-ms="pollIntervalMs"
             :server-auth-revision="serverAuthRevision" @expand-image="openLightbox" />
-        <main v-show="!settingsOpen && !dglOpen" class="studio-workspace">
+        <main v-show="!dglOpen" class="studio-workspace">
             <section class="output-stage" aria-label="Generated output" @dragover="onReferenceDragover" @drop="onReferenceDrop">
                 <div class="output-canvas" :style="{ '--output-ratio': outputAspectRatio }">
                     <div v-if="livePreviewSrc" class="hero-frame hero-frame--media hero-frame--preview">
@@ -1038,6 +1094,9 @@ onBeforeUnmount(() => {
                         <div class="hero-frame__preview-overlay">
                             <span class="hero-frame__preview-label">Preview</span>
                         </div>
+                    </div>
+                    <div v-else-if="currentStatus === 'queued' || currentStatus === 'generating'" class="hero-frame hero-frame--generating">
+                        <GeneratingCanvas :label="currentStatus === 'queued' ? 'Waiting in queue' : currentJobKind === 'vid_gen' ? 'Creating video' : 'Creating image'" />
                     </div>
                     <div v-else-if="videoPreviewSrc" class="hero-frame hero-frame--media">
                         <video class="hero-frame__video" :src="videoPreviewSrc" controls autoplay loop muted playsinline />
@@ -1090,6 +1149,8 @@ onBeforeUnmount(() => {
                                 <button v-else-if="comparisonInputs" class="btn-ghost stage-compare-button" type="button" :aria-pressed="comparisonIndex !== null"
                                     @click="comparisonIndex = comparisonIndex === null ? 0 : null">Compare</button>
                                 <button class="btn-ghost" type="button" aria-haspopup="dialog" @click="generationDetails?.showModal()">Details</button>
+                                <button v-if="selectedGenerationSource" class="btn-ghost" type="button" aria-haspopup="dialog"
+                                    @click="scriptDialog?.show({ source: selectedGenerationSource }, currentJob?.id ?? '')">Script</button>
                                 <button v-if="downloadableSrc" class="btn-secondary" type="button" @click="downloadSelected">Download</button>
                             </div>
                         </template>
@@ -1158,7 +1219,7 @@ onBeforeUnmount(() => {
                     <div class="field">
                         <label for="image-seed">Seed</label>
                         <div class="seed-input">
-                            <input id="image-seed" v-model.number="form.seed" type="number" />
+                            <NumberField id="image-seed" v-model="form.seed" label="Seed" />
                             <button class="btn-secondary" type="button" title="Generate a random seed" @click="randomizeSeed">Random</button>
                         </div>
                     </div>
@@ -1187,7 +1248,7 @@ onBeforeUnmount(() => {
                         <div class="field">
                             <label for="video-seed">Seed</label>
                             <div class="seed-input">
-                                <input id="video-seed" v-model.number="form.seed" type="number" />
+                                <NumberField id="video-seed" v-model="form.seed" label="Seed" />
                                 <button class="btn-secondary" type="button" title="Generate a random seed" @click="randomizeSeed">Random</button>
                             </div>
                         </div>
@@ -1216,8 +1277,9 @@ onBeforeUnmount(() => {
                         </div>
                         <div class="field">
                             <label for="sample-steps">Steps</label>
-                            <input v-if="fixedSigmaSteps" id="sample-steps" :value="fixedSigmaSteps" type="number" disabled aria-describedby="preset-sigma-hint" />
-                            <input v-else id="sample-steps" v-model.number="form.sample_params.sample_steps" type="number" />
+                            <NumberField v-if="fixedSigmaSteps" id="sample-steps" :model-value="fixedSigmaSteps" label="Steps"
+                                disabled aria-describedby="preset-sigma-hint" />
+                            <NumberField v-else id="sample-steps" v-model="form.sample_params.sample_steps" label="Steps" />
                         </div>
                     </div>
                     <p v-if="fixedSigmaSteps" id="preset-sigma-hint" class="hint">Select another scheduler to change the step count.</p>
@@ -1232,7 +1294,10 @@ onBeforeUnmount(() => {
                     </div>
                 <CollapsibleSection class="stack-top" eyebrow="Guidance" :summary="guidanceSummary" :open="sectionState.guidance" variant="module" @toggle="toggleSection('guidance')">
                     <div class="fields">
-                        <div class="field"><label>CFG Scale</label><input v-model.number="form.sample_params.guidance.txt_cfg" type="number" step="0.1" /></div>
+                        <div class="field">
+                            <label for="sample-cfg-scale">CFG Scale</label>
+                            <NumberField id="sample-cfg-scale" v-model="form.sample_params.guidance.txt_cfg" label="CFG Scale" :step="0.1" />
+                        </div>
                         <div v-if="hasFeature('distilled_guidance')" class="field"><label>Distilled Guidance</label><input v-model.number="form.sample_params.guidance.distilled_guidance" type="number" step="0.1" /></div>
                     </div>
                     <div v-if="hasGuidanceExtras" class="sample-panel__extras">
@@ -1271,14 +1336,20 @@ onBeforeUnmount(() => {
                                     <option v-for="sampler in samplers" :key="`high-noise-${sampler}`" :value="sampler">{{ sampler }}</option>
                                 </select>
                             </div>
-                            <div class="field"><label>Steps</label><input v-model.number="form.high_noise_sample_params.sample_steps" type="number" /></div>
+                            <div class="field">
+                                <label for="high-noise-steps">Steps</label>
+                                <NumberField id="high-noise-steps" v-model="form.high_noise_sample_params.sample_steps" label="Steps" />
+                            </div>
                             <div v-if="sampleHasEta(form.high_noise_sample_params)" class="field"><label>Eta</label><input v-model="form.high_noise_sample_params.eta" type="number" step="0.01" placeholder="blank = auto" /></div>
                             <div v-if="hasFeature('shifted_timestep')" class="field"><label>Shifted Timestep</label><input v-model.number="form.high_noise_sample_params.shifted_timestep" type="number" /></div>
                         </div>
                     </CollapsibleSection>
                     <CollapsibleSection class="stack-top" eyebrow="Guidance" :summary="buildGuidanceSummary(form.high_noise_sample_params)" :open="sectionState.highNoiseGuidance" variant="plain" @toggle="toggleSection('highNoiseGuidance')">
                         <div class="fields">
-                            <div class="field"><label>CFG Scale</label><input v-model.number="form.high_noise_sample_params.guidance.txt_cfg" type="number" step="0.1" /></div>
+                            <div class="field">
+                                <label for="high-noise-cfg-scale">CFG Scale</label>
+                                <NumberField id="high-noise-cfg-scale" v-model="form.high_noise_sample_params.guidance.txt_cfg" label="CFG Scale" :step="0.1" />
+                            </div>
                             <div v-if="hasFeature('distilled_guidance')" class="field"><label>Distilled Guidance</label><input v-model.number="form.high_noise_sample_params.guidance.distilled_guidance" type="number" step="0.1" /></div>
                             <div v-if="hasFeature('img_cfg')" class="field"><label>Image CFG</label><input v-model="form.high_noise_sample_params.guidance.img_cfg" type="number" step="0.1" placeholder="blank = follow text cfg" /></div>
                             <div v-if="hasFeature('slg')" class="field"><label>SLG Layers</label><input v-model="form.high_noise_sample_params.guidance.slg_layers" placeholder="7,8,9" /></div>
@@ -1370,9 +1441,11 @@ onBeforeUnmount(() => {
                 <p v-if="statusMessage" class="hint">{{ statusMessage }}</p>
             </div>
         </dialog>
-        <div v-if="lightboxOpen && lightboxImageSrc" class="lightbox" role="dialog" aria-modal="true" aria-label="Expanded image" @click.self="closeLightbox" @keydown.esc.stop.prevent="closeLightbox" @keydown.tab.prevent>
-            <button id="lightbox-close" class="lightbox__close" type="button" @click="closeLightbox">Close</button>
-            <img class="lightbox__image" :src="lightboxImageSrc" :alt="lightboxImageAlt" />
-        </div>
+        <GenerationScriptDialog ref="scriptDialog" open-label="Open in DGL" :open-draft="openDglDraft" />
+        <dialog ref="lightbox" class="lightbox image-lightbox" aria-label="Expanded image"
+            @click.self="lightbox?.close()" @close="closeLightbox" @keydown.tab.prevent>
+            <button class="lightbox__close" type="button" autofocus @click="lightbox?.close()">Close</button>
+            <img v-if="lightboxImageSrc" class="lightbox__image" :src="lightboxImageSrc" :alt="lightboxImageAlt" />
+        </dialog>
     </div>
 </template>

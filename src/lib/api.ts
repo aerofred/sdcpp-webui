@@ -1,4 +1,4 @@
-import type { Capabilities, Job, Recipe, ModelFile, ModelStatus, CatalogError, DglJob, ProgressJob } from "./types";
+import type { Capabilities, Job, Recipe, MediaFile, ModelFile, ModelStatus, CatalogError, DglJob, DglJobInput, DglSourceInspection, DglModelSourceCheck, DglDownloadJob, ProgressJob } from "./types";
 
 function withBase(baseUrl: string, path: string): string {
     const base = String(baseUrl || window.location.pathname).trim().replace(/\/+$/, "");
@@ -78,6 +78,25 @@ export function mediaViewUrl(root: string, path: string, revision = 0): string {
     return withBase("", "/sdcpp/v1/view?" + params);
 }
 
+const mediaMetadataPath = "/sdcpp/v1/media/metadata";
+
+export function inspectDglFile(file: Blob, signal?: AbortSignal): Promise<DglSourceInspection> {
+    if (file.size > 256 * 1024 * 1024) {
+        return Promise.reject(new Error("The file exceeds the 256 MiB DGL import limit."));
+    }
+    return fetchJson("", mediaMetadataPath, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file,
+        signal,
+    });
+}
+
+export function inspectSavedDglMedia(viewUrl: string, signal?: AbortSignal): Promise<DglSourceInspection> {
+    const params = new URL(viewUrl, window.location.href).search;
+    return fetchJson("", mediaMetadataPath + params, { cache: "no-store", signal });
+}
+
 export function submitImageJob(baseUrl: string, body: unknown): Promise<Job> {
     return fetchJson<Job>(baseUrl, "/sdcpp/v1/img_gen", {
         method: "POST",
@@ -114,6 +133,9 @@ export function getRecipes(baseUrl: string): Promise<{ recipes: Recipe[]; errors
 export function getModelFiles(baseUrl: string): Promise<{ files: ModelFile[]; errors: CatalogError[] }> {
     return fetchJson(baseUrl, "/sdcpp/v1/model-files");
 }
+export function getMediaFiles(baseUrl: string): Promise<{ files: MediaFile[] }> {
+    return fetchJson(baseUrl, "/sdcpp/v1/media-files");
+}
 export function getModelStatus(baseUrl: string): Promise<ModelStatus> {
     return fetchJson(baseUrl, "/sdcpp/v1/models/status");
 }
@@ -127,8 +149,16 @@ export function listDglScripts(): Promise<{ directory: string; scripts: string[]
     return fetchJson("", dglPath + "/scripts", { cache: "no-store" });
 }
 
+export function listDglTemplates(): Promise<{ templates: string[] }> {
+    return fetchJson("", dglPath + "/templates");
+}
+
 export function loadDglScript(name: string): Promise<{ source: string }> {
     return fetchJson("", dglPath + "/script?" + new URLSearchParams({ name }), { cache: "no-store" });
+}
+
+export function loadDglTemplate(id: string): Promise<{ source: string }> {
+    return fetchJson("", dglPath + "/template?" + new URLSearchParams({ id }));
 }
 
 export function saveDglScript(name: string, source: string, previousSource?: string): Promise<{ name: string }> {
@@ -139,11 +169,28 @@ export function saveDglScript(name: string, source: string, previousSource?: str
     });
 }
 
-export function submitDglJob(source: string, signal: AbortSignal): Promise<DglJob> {
-    return fetchJson("", dglPath + "/jobs", {
+export function checkDglModels(source: string, signal?: AbortSignal): Promise<DglModelSourceCheck> {
+    return fetchJson("", dglPath + "/models/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ source }),
+        signal,
+    });
+}
+
+export function downloadDglModels(source: string, paths: string[]): Promise<DglDownloadJob> {
+    return fetchJson("", dglPath + "/downloads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source, paths }),
+    });
+}
+
+export function submitDglJob(source: string, signal: AbortSignal, inputs?: Record<string, DglJobInput>): Promise<DglJob> {
+    return fetchJson("", dglPath + "/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source, inputs }),
         signal,
     });
 }
